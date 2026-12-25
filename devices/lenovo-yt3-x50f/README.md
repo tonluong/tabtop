@@ -45,8 +45,7 @@
      /system/bin/btnvtool -p 2>&1 | sed -n "s/.*board-address:[[:space:]]*//p" \
      | tr -d " \r\n" | tr "." ":" | tr "a-f" "A-F" > /data/alpine/root/bt/bdaddr'
    ```
-4. **Standalone boot & USB charger quirk:** Only the `boot` partition was flashed (after verifying the exact image with `fastboot boot`). Returning to stock Android is `fastboot flash boot backup/boot.img`.
-   - **Offline charging note:** Shutting down while USB power is connected causes the Qualcomm PMIC to immediately reboot into `androidboot.mode=charger`. Because TWRP's `/init` triggers `on charger` instead of `on late-init` and has no `on charger` handler, the screen stays on the Lenovo splash logo (`/data` is not mounted). Unplug USB before shutting down (or unplug and hold Power ~8–10 s to exit charger mode).
+4. **Standalone boot & offline charging:** Only the `boot` partition was flashed (after verifying the exact image with `fastboot boot`). Returning to stock Android is `fastboot flash boot backup/boot.img`. `make-boot.py` bundles the stock statically-linked `healthd` charger and battery PNGs from `backup/boot.img`, so shutting down on USB shows the charging animation, turns off the backlight automatically, and boots back into TabTop Linux on a 2–3 s Power hold.
 5. **Camera (`camera-snap`):** Copy [`camera-snap`](camera-snap) to `/data/alpine/usr/local/bin/camera-snap` (requires `python3` and `ffmpeg` in `/data/alpine`). Running `camera-snap` powers up `ov8865_q8v18a` on demand, saves an 8 MP JPEG to `~/Pictures/`, and shuts down `mm-qcamera-daemon` + removes the temporary 12 MB YUV frame before exiting.
 
 ## Files
