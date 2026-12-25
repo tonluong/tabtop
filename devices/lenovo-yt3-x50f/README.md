@@ -52,3 +52,5 @@
 
 - Boot image recipe: [`linux/boot/make-boot.py`](../../linux/boot/make-boot.py) with stock `YT3-X50F` `backup/boot.img` + `twrp-3.7.0_9-0-mimbre.img` (sha256 `bf5d7917e5ce3ee9f7f7656bc9d018c16901dad73b32bdf64867e1780e157591`).
 - On-demand 8 MP camera CLI helper: [`camera-snap`](camera-snap).
+- Optional 512 MB zRAM swap script (install to `/usr/local/bin/zram-init`): [`zram-init`](zram-init).
+- Optional salted SHA-256 lock-screen PIN helper (install to `/usr/local/bin/set-pin`): [`set-pin`](set-pin).

@@ -704,41 +704,237 @@ static void osk_release(int x, int y) {
   if (rerender) osk_render();
 }
 
-/* ------------------------------------------------------------------ lock screen */
-static struct { int on, leaving; double t0; int yoff; } lk;
+/* ------------------------------------------------------------------ lock screen (+ optional salted SHA-256 PIN) */
+static void sha256_hex(const char *msg, size_t len, char out[65]) {
+  static const u32 K[64] = {
+    0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,
+    0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,
+    0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,
+    0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,
+    0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,
+    0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,
+    0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,
+    0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2
+  };
+  u32 h[8] = {0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19};
+  size_t total = ((len + 9 + 63) / 64) * 64;
+  unsigned char *buf = calloc(1, total);
+  if (!buf) { out[0] = 0; return; }
+  memcpy(buf, msg, len); buf[len] = 0x80;
+  uint64_t bits = (uint64_t)len * 8;
+  for (int i = 0; i < 8; i++) buf[total - 1 - i] = (unsigned char)(bits >> (8 * i));
+  for (size_t off = 0; off < total; off += 64) {
+    u32 w[64];
+    for (int i = 0; i < 16; i++)
+      w[i] = ((u32)buf[off+i*4]<<24)|((u32)buf[off+i*4+1]<<16)|((u32)buf[off+i*4+2]<<8)|buf[off+i*4+3];
+    for (int i = 16; i < 64; i++) {
+      u32 s0 = ((w[i-15]>>7)|(w[i-15]<<25))^((w[i-15]>>18)|(w[i-15]<<14))^(w[i-15]>>3);
+      u32 s1 = ((w[i-2]>>17)|(w[i-2]<<15))^((w[i-2]>>19)|(w[i-2]<<13))^(w[i-2]>>10);
+      w[i] = w[i-16] + s0 + w[i-7] + s1;
+    }
+    u32 a=h[0],b=h[1],c=h[2],d=h[3],e=h[4],f=h[5],g=h[6],hh=h[7];
+    for (int i = 0; i < 64; i++) {
+      u32 S1 = ((e>>6)|(e<<26))^((e>>11)|(e<<21))^((e>>25)|(e<<7));
+      u32 ch = (e&f)^((~e)&g), t1 = hh + S1 + ch + K[i] + w[i];
+      u32 S0 = ((a>>2)|(a<<30))^((a>>13)|(a<<19))^((a>>22)|(a<<10));
+      u32 maj = (a&b)^(a&c)^(b&c), t2 = S0 + maj;
+      hh=g; g=f; f=e; e=d+t1; d=c; c=b; b=a; a=t1+t2;
+    }
+    h[0]+=a; h[1]+=b; h[2]+=c; h[3]+=d; h[4]+=e; h[5]+=f; h[6]+=g; h[7]+=hh;
+  }
+  free(buf);
+  for (int i = 0; i < 8; i++) snprintf(out + i * 8, 9, "%08x", h[i]);
+  out[64] = 0;
+}
+
+static struct {
+  int on, leaving; double t0; int yoff;
+  int has_pin, pin_len;
+  char pin_salt[32], pin_hash[65];
+  char entry[12]; int nentry, fails, press_key;
+  double err_until, wait_until;
+} lk;
 static Layer L_lock;
+static const char *lk_labels[12] = {"1","2","3","4","5","6","7","8","9","C","0","<"};
+#define LK_BTN_D 72
+#define LK_BTN_G 20
+static Rect lk_btn_rect(int idx) {
+  int col = idx % 3, row = idx / 3;
+  int gw = 3 * LK_BTN_D + 2 * LK_BTN_G;
+  int gx = (SW - gw) / 2, gy = 318;
+  return (Rect){gx + col * (LK_BTN_D + LK_BTN_G), gy + row * (LK_BTN_D + LK_BTN_G), LK_BTN_D, LK_BTN_D};
+}
+static void lock_load_pin(void) {
+  lk.has_pin = 0; lk.pin_len = 0; lk.pin_salt[0] = 0; lk.pin_hash[0] = 0;
+  char buf[160] = "";
+  read_str(UI "/state/lock_pin", buf, sizeof buf);
+  int len = 0; char salt[32] = "", hash[65] = "";
+  if (sscanf(buf, "%d:%31[^:]:%64s", &len, salt, hash) == 3 && len >= 4 && len <= 8 && strlen(hash) == 64) {
+    lk.has_pin = 1; lk.pin_len = len;
+    snprintf(lk.pin_salt, sizeof lk.pin_salt, "%s", salt);
+    snprintf(lk.pin_hash, sizeof lk.pin_hash, "%s", hash);
+  }
+}
 static void lock_render(void) {
   pic_alloc(&L_lock.p, SW, SH, 0); L_lock.x = 0; L_lock.w = SW; L_lock.h = SH; L_lock.argb = 0; L_lock.vis = 1;
   Picture d = L_lock.p.pic;
   XRenderComposite(dpy, PictOpSrc, wall_blur.pic, None, d, 0, 0, 0, 0, 0, 0, SW, SH);
-  XRenderColor dim = {0, 0, 0, 0x3800}; XRenderFillRectangle(dpy, PictOpOver, d, &dim, 0, 0, SW, SH);
-  int ay = SH - 250;
-  { Canvas c = cv_new(240, 160); fill_circle(&c, 120, 46, 44, 0xFFFFFF, .30f); ring(&c, 120, 46, 44, 1.5f, 0xFFFFFF, .5f); fill_rr(&c, 10, 46 + 92, 220, 34 - 14, 10, 0xFFFFFF, 0);
-    fill_rr(&c, 10, 126, 220, 34, 17, 0xFFFFFF, .20f);
-    Pic p = {0}; pic_from_canvas(&p, &c, 1); XRenderComposite(dpy, PictOpOver, p.pic, None, d, 0, 0, 0, 0, SW / 2 - 120, ay - 46, 240, 160); pic_free(&p); cv_free(&c); }
+  XRenderColor dim = {0, 0, 0, lk.has_pin ? 0x5400 : 0x3800}; XRenderFillRectangle(dpy, PictOpOver, d, &dim, 0, 0, SW, SH);
   time_t t = time(0); struct tm tm; localtime_r(&t, &tm);
   char tb[16], db[64]; if (clock24) strftime(tb, sizeof tb, "%H:%M", &tm); else snprintf(tb, sizeof tb, "%d:%02d", (tm.tm_hour + 11) % 12 + 1, tm.tm_min);
   strftime(db, sizeof db, "%A, %B %e", &tm);
-  XftFont *fbig = FNT(96, 180), *fd = FNT(22, 100), *fn = FNT(17, 180), *fh = FNT(14, 100);
-  int tw = text_w(fbig, tb); text_at(L_lock.p.pm, 0, fbig, (SW - tw) / 2, 200, 0xFFFFFF, .95f, tb);
-  tw = text_w(fd, db); text_at(L_lock.p.pm, 0, fd, (SW - tw) / 2, 88, 0xFFFFFF, .9f, db);
-  char user[64]; read_str(UI "/state/device_name", user, sizeof user); if (!user[0]) snprintf(user, sizeof user, "Tablet");
-  char ini[2] = {(char)toupper((unsigned char)user[0]), 0};
-  tw = text_w(FNT(40, 180), ini); text_at(L_lock.p.pm, 0, FNT(40, 180), (SW - tw) / 2, ay + 15, 0xFFFFFF, 1, ini);
-  tw = text_w(fn, user); text_at(L_lock.p.pm, 0, fn, (SW - tw) / 2, ay + 74, 0xFFFFFF, 1, user);
-  const char *h = "Tap or press any key to unlock"; tw = text_w(fh, h); text_at(L_lock.p.pm, 0, fh, (SW - tw) / 2, ay + 114, 0xFFFFFF, .9f, h);
+  if (!lk.has_pin) {
+    int ay = SH - 250;
+    { Canvas c = cv_new(240, 160); fill_circle(&c, 120, 46, 44, 0xFFFFFF, .30f); ring(&c, 120, 46, 44, 1.5f, 0xFFFFFF, .5f);
+      fill_rr(&c, 10, 126, 220, 34, 17, 0xFFFFFF, .20f);
+      Pic p = {0}; pic_from_canvas(&p, &c, 1); XRenderComposite(dpy, PictOpOver, p.pic, None, d, 0, 0, 0, 0, SW / 2 - 120, ay - 46, 240, 160); pic_free(&p); cv_free(&c); }
+    XftFont *fbig = FNT(96, 180), *fd = FNT(22, 100), *fn = FNT(17, 180), *fh = FNT(14, 100);
+    int tw = text_w(fbig, tb); text_at(L_lock.p.pm, 0, fbig, (SW - tw) / 2, 200, 0xFFFFFF, .95f, tb);
+    tw = text_w(fd, db); text_at(L_lock.p.pm, 0, fd, (SW - tw) / 2, 88, 0xFFFFFF, .9f, db);
+    char user[64]; read_str(UI "/state/device_name", user, sizeof user); if (!user[0]) snprintf(user, sizeof user, "Tablet");
+    char ini[2] = {(char)toupper((unsigned char)user[0]), 0};
+    tw = text_w(FNT(40, 180), ini); text_at(L_lock.p.pm, 0, FNT(40, 180), (SW - tw) / 2, ay + 15, 0xFFFFFF, 1, ini);
+    tw = text_w(fn, user); text_at(L_lock.p.pm, 0, fn, (SW - tw) / 2, ay + 74, 0xFFFFFF, 1, user);
+    const char *h = "Tap or press any key to unlock"; tw = text_w(fh, h); text_at(L_lock.p.pm, 0, fh, (SW - tw) / 2, ay + 114, 0xFFFFFF, .9f, h);
+    layer_damage(&L_lock);
+    return;
+  }
+  /* PIN lock layout */
+  double now = now_ms();
+  XftFont *fbig = FNT(76, 180), *fd = FNT(20, 100), *fn = FNT(16, 150), *fk = FNT(28, 140);
+  int tw = text_w(fd, db); text_at(L_lock.p.pm, 0, fd, (SW - tw) / 2, 68, 0xFFFFFF, .88f, db);
+  tw = text_w(fbig, tb); text_at(L_lock.p.pm, 0, fbig, (SW - tw) / 2, 162, 0xFFFFFF, .96f, tb);
+  char msg[64]; u32 msg_col = 0xFFFFFF;
+  if (now < lk.wait_until) {
+    int rem = (int)((lk.wait_until - now + 999.0) / 1000.0);
+    snprintf(msg, sizeof msg, "Too many tries — wait %ds", rem > 0 ? rem : 1);
+    msg_col = 0xFF8A80;
+  } else if (now < lk.err_until) {
+    snprintf(msg, sizeof msg, "Incorrect PIN");
+    msg_col = 0xFF8A80;
+  } else {
+    snprintf(msg, sizeof msg, "Enter PIN");
+  }
+  tw = text_w(fn, msg); text_at(L_lock.p.pm, 0, fn, (SW - tw) / 2, 224, msg_col, .95f, msg);
+  /* PIN dots + circular glass keypad drawn on a single canvas */
+  {
+    int cw = 320, ch = 460, ox = (SW - cw) / 2, oy = 250;
+    Canvas c = cv_new(cw, ch);
+    int n = lk.pin_len, dg = 26, dw = (n - 1) * dg;
+    for (int i = 0; i < n; i++) {
+      float dx = cw / 2.f - dw / 2.f + i * dg, dy = 22.f;
+      if (i < lk.nentry) fill_circle(&c, dx, dy, 7.5f, 0xFFFFFF, .96f);
+      else ring(&c, dx, dy, 7.5f, 1.8f, 0xFFFFFF, .65f);
+    }
+    for (int i = 0; i < 12; i++) {
+      Rect r = lk_btn_rect(i);
+      float cx = r.x - ox + r.w / 2.f, cy = r.y - oy + r.h / 2.f, rad = r.w / 2.f - 1.f;
+      int hi = (lk.press_key == i);
+      fill_circle(&c, cx, cy, rad, 0xFFFFFF, hi ? .44f : .18f);
+      ring(&c, cx, cy, rad, 1.4f, 0xFFFFFF, hi ? .85f : .38f);
+    }
+    Pic p = {0}; pic_from_canvas(&p, &c, 1);
+    XRenderComposite(dpy, PictOpOver, p.pic, None, d, 0, 0, 0, 0, ox, oy, cw, ch);
+    pic_free(&p); cv_free(&c);
+  }
+  for (int i = 0; i < 12; i++) {
+    Rect r = lk_btn_rect(i);
+    const char *lb = lk_labels[i];
+    XftFont *f = (i == 9 || i == 11) ? FNT(22, 140) : fk;
+    int lw = text_w(f, lb);
+    text_at(L_lock.p.pm, 0, f, r.x + (r.w - lw) / 2, r.y + r.h / 2 + 10, 0xFFFFFF, .95f, lb);
+  }
   layer_damage(&L_lock);
+}
+static void unlock_screen(void);
+static void lock_submit(void) {
+  if (!lk.has_pin || lk.nentry == 0) return;
+  double now = now_ms();
+  if (now < lk.wait_until) return;
+  char raw[64], hex[65];
+  snprintf(raw, sizeof raw, "%s:%.*s", lk.pin_salt, lk.nentry, lk.entry);
+  sha256_hex(raw, strlen(raw), hex);
+  memset(raw, 0, sizeof raw);
+  int diff = 0;
+  for (int i = 0; i < 64; i++) diff |= (unsigned char)hex[i] ^ (unsigned char)lk.pin_hash[i];
+  memset(lk.entry, 0, sizeof lk.entry); lk.nentry = 0;
+  if (diff == 0) {
+    lk.fails = 0; lk.err_until = 0; lk.wait_until = 0; lk.press_key = -1;
+    unlock_screen();
+  } else {
+    lk.fails++;
+    lk.err_until = now + 1500.0;
+    if (lk.fails >= 5) { lk.wait_until = now + 5000.0; lk.fails = 0; }
+    lock_render(); anim_kick();
+  }
+}
+static void lock_digit(char ch) {
+  if (!lk.has_pin || lk.leaving || now_ms() < lk.wait_until) return;
+  if (lk.nentry < lk.pin_len && lk.nentry < (int)sizeof lk.entry - 1) {
+    lk.entry[lk.nentry++] = ch;
+    lk.entry[lk.nentry] = 0;
+    lk.err_until = 0;
+    if (lk.nentry == lk.pin_len) { lock_submit(); return; }
+    lock_render();
+  }
+}
+static void lock_key(KeySym ks, const char *txt) {
+  if (!lk.on || lk.leaving) return;
+  if (!lk.has_pin) { if (now_ms() - wake_t > 300) unlock_screen(); return; }
+  if (now_ms() < lk.wait_until) return;
+  if (ks >= XK_KP_0 && ks <= XK_KP_9) { lock_digit((char)('0' + (ks - XK_KP_0))); return; }
+  if (txt && txt[0] >= '0' && txt[0] <= '9') { lock_digit(txt[0]); return; }
+  if (ks == XK_BackSpace) { if (lk.nentry > 0) { lk.entry[--lk.nentry] = 0; lock_render(); } return; }
+  if (ks == XK_Escape) { memset(lk.entry, 0, sizeof lk.entry); lk.nentry = 0; lock_render(); return; }
+  if (ks == XK_Return || ks == XK_KP_Enter) { lock_submit(); return; }
+}
+static int lock_hit(int x, int y) {
+  for (int i = 0; i < 12; i++) {
+    Rect r = lk_btn_rect(i);
+    float dx = x - (r.x + r.w / 2.f), dy = y - (r.y + r.h / 2.f), rad = r.w / 2.f + 4.f;
+    if (dx * dx + dy * dy <= rad * rad) return i;
+  }
+  return -1;
+}
+static void lock_press(int x, int y) {
+  if (!lk.on || lk.leaving) return;
+  if (!lk.has_pin) { if (now_ms() - wake_t > 300) unlock_screen(); return; }
+  if (now_ms() < lk.wait_until) return;
+  int k = lock_hit(x, y);
+  lk.press_key = k;
+  if (k >= 0) lock_render();
+}
+static void lock_release(int x, int y) {
+  if (!lk.on || lk.leaving || !lk.has_pin) return;
+  int p = lk.press_key; lk.press_key = -1;
+  if (p < 0) return;
+  int k = lock_hit(x, y);
+  if (k != p) { lock_render(); return; }
+  if (k < 9) lock_digit((char)('1' + k));
+  else if (k == 9) { memset(lk.entry, 0, sizeof lk.entry); lk.nentry = 0; lock_render(); }
+  else if (k == 10) lock_digit('0');
+  else if (k == 11) { if (lk.nentry > 0) { lk.entry[--lk.nentry] = 0; } lock_render(); }
 }
 static void lock_screen(void) {
   if (lk.on) return;
   close_overlays(); osk_show(0);
+  lock_load_pin();
+  memset(lk.entry, 0, sizeof lk.entry); lk.nentry = 0; lk.press_key = -1; lk.err_until = 0;
   lk.on = 1; lk.leaving = 0; lk.yoff = 0; L_lock.y = 0; lock_render(); L_lock.alpha = 1;
   XSetInputFocus(dpy, key_sink, RevertToPointerRoot, CurrentTime);
   update_input_windows();
 }
 static void unlock_screen(void) { if (!lk.on || lk.leaving) return; lk.leaving = 1; lk.t0 = now_ms(); if (anim_speed <= 0) lk.t0 -= 1000; anim_kick(); }
 static int lock_tick(double now) {
-  if (!lk.on || !lk.leaving) return 0;
+  if (!lk.on) return 0;
+  if (!lk.leaving) {
+    if (lk.wait_until > 0) {
+      if (now >= lk.wait_until) { lk.wait_until = 0; lk.err_until = 0; lock_render(); return 0; }
+      return 0;
+    }
+    if (lk.err_until > 0 && now >= lk.err_until) { lk.err_until = 0; lock_render(); return 0; }
+    return 0;
+  }
   double t = (now - lk.t0) / 260.0; float k = ease_io((float)t);
   int y = -(int)(SH * k); if (y != L_lock.y) { layer_damage(&L_lock); L_lock.y = y; L_lock.alpha = 1 - k * .6f; layer_damage(&L_lock); }
   if (t >= 1) { lk.on = 0; layer_drop(&L_lock); L_lock.y = 0; focus(focused); update_input_windows(); damage_all(); return 0; }
@@ -888,7 +1084,7 @@ static void update_input_windows(void) {
   else XUnmapWindow(dpy, osk_in);
   if (overlay_open()) { XMapWindow(dpy, modal_in); shell_inputs[nshell_inputs++] = modal_in; } else XUnmapWindow(dpy, modal_in);
   if (notif_showing) { XMapWindow(dpy, notif_in); shell_inputs[nshell_inputs++] = notif_in; } else XUnmapWindow(dpy, notif_in);
-  if (!fs) { XMapWindow(dpy, bar_in); XMapWindow(dpy, dock_in); shell_inputs[nshell_inputs++] = bar_in; shell_inputs[nshell_inputs++] = dock_in; }
+  if (!fs && !lk.on) { XMapWindow(dpy, bar_in); XMapWindow(dpy, dock_in); shell_inputs[nshell_inputs++] = bar_in; shell_inputs[nshell_inputs++] = dock_in; }
   else { XUnmapWindow(dpy, bar_in); XUnmapWindow(dpy, dock_in); }
   restack();
 }

@@ -1,0 +1,72 @@
+#!/usr/bin/env python3
+"""Set, check, or clear the mshell lock-screen PIN (stored as salted SHA-256).
+
+Usage:
+  set-pin             # interactive masked prompt (4-8 digits)
+  set-pin 1234        # set PIN non-interactively
+  set-pin --status    # show whether a PIN is configured
+  set-pin --clear     # remove PIN (restores tap-to-unlock)
+"""
+
+import getpass
+import hashlib
+import os
+import secrets
+import sys
+
+PIN_FILE = "/root/ui/state/lock_pin"
+
+
+def valid_pin(pin: str) -> bool:
+    return 4 <= len(pin) <= 8 and pin.isdigit()
+
+
+def main() -> int:
+    args = sys.argv[1:]
+    if args == ["--status"]:
+        if os.path.exists(PIN_FILE) and os.path.getsize(PIN_FILE) > 0:
+            raw = open(PIN_FILE).read().strip()
+            parts = raw.split(":")
+            if len(parts) == 3 and parts[0].isdigit():
+                print(f"Lock PIN: enabled ({parts[0]} digits)")
+                return 0
+        print("Lock PIN: disabled (tap-to-unlock)")
+        return 0
+
+    if args == ["--clear"]:
+        try:
+            os.unlink(PIN_FILE)
+        except FileNotFoundError:
+            pass
+        print("Lock PIN cleared (tap-to-unlock enabled).")
+        return 0
+
+    if len(args) == 1 and not args[0].startswith("-"):
+        pin = args[0]
+    elif len(args) == 0:
+        pin = getpass.getpass("New PIN (4-8 digits): ").strip()
+        confirm = getpass.getpass("Confirm PIN: ").strip()
+        if pin != confirm:
+            sys.stderr.write("set-pin: PINs do not match\n")
+            return 1
+    else:
+        sys.stderr.write(__doc__)
+        return 2
+
+    if not valid_pin(pin):
+        sys.stderr.write("set-pin: PIN must be 4 to 8 digits (0-9)\n")
+        return 1
+
+    os.makedirs(os.path.dirname(PIN_FILE), exist_ok=True)
+    salt = secrets.token_hex(8)
+    digest = hashlib.sha256(f"{salt}:{pin}".encode("utf-8")).hexdigest()
+    fd = os.open(PIN_FILE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write(f"{len(pin)}:{salt}:{digest}\n")
+    os.chmod(PIN_FILE, 0o600)
+    print(f"Lock PIN set ({len(pin)} digits, salted SHA-256 stored in {PIN_FILE}).")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

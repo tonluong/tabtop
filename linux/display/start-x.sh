@@ -31,6 +31,7 @@ if [ ! -L /sys/class/graphics/fb0/device/subsystem ]; then
   mountpoint -q /sys/class/graphics || mount -o bind /tmp/fb-sys /sys/class/graphics
 fi
 [ -f /etc/hosts ] || echo "127.0.0.1 localhost" > /etc/hosts
+[ -x /usr/local/bin/zram-init ] && /usr/local/bin/zram-init >/tmp/zram-boot.log 2>&1 || true
 mkdir -p /run/udev/data
 [ -f /run/udev/data/c13:64 ] || udevadm test /sys/class/input/event0 >/dev/null 2>&1 || true
 # (busybox pidof+kill: procps pkill was seen failing to signal the server)

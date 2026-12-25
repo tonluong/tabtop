@@ -113,16 +113,42 @@ static void keys_read(int fd) {
       } else if (e->type == EV_SW && e->code == SW_LID) sleep_display(e->value);
     }
 }
-static double wake_t;
+static void sleep_power_mode(int low) {
+  const char *gov = low ? "powersave\n" : "performance\n";
+  for (int i = 0; i < 4; i++) {
+    char p[96]; snprintf(p, sizeof p, "devices/system/cpu/cpu%d/cpufreq/scaling_governor", i);
+    write_str(sysp(p), gov);
+  }
+  DIR *d = opendir(sysp("class/devfreq"));
+  if (d) {
+    struct dirent *de;
+    while ((de = readdir(d))) {
+      if (strncmp(de->d_name, "qcom,cpubw.", 11)) continue;
+      char src[160], dst[160], buf[64] = "";
+      snprintf(src, sizeof src, "class/devfreq/%s/%s", de->d_name, low ? "available_frequencies" : "max_freq");
+      read_str(sysp(src), buf, sizeof buf);
+      if (low) { char *sp = strchr(buf, ' '); if (sp) *sp = 0; }
+      if (buf[0]) {
+        size_t bl = strlen(buf);
+        if (bl + 1 < sizeof buf) { buf[bl] = '\n'; buf[bl + 1] = 0; }
+        snprintf(dst, sizeof dst, "class/devfreq/%s/min_freq", de->d_name);
+        write_str(sysp(dst), buf);
+      }
+    }
+    closedir(d);
+  }
+}
 void sleep_display(int on) {
   if (on == asleep) return;
   if (on) {
     lock_screen(); dirty = 1; paint(); XSync(dpy, False);
     write_str(sysp("class/graphics/fb0/blank"), "4\n");
+    sleep_power_mode(1);
     asleep = 1;
     XGrabPointer(dpy, key_sink, False, ButtonPressMask | ButtonReleaseMask | PointerMotionMask, GrabModeAsync, GrabModeAsync, None, None, CurrentTime);
     LOG("sleep\n");
   } else {
+    sleep_power_mode(0);
     write_str(sysp("class/graphics/fb0/blank"), "0\n");
     asleep = 0; wake_t = now_ms();
     XUngrabPointer(dpy, CurrentTime);
@@ -155,7 +181,7 @@ static void on_key(XKeyEvent *e) {
   KeySym base = XkbKeycodeToKeysym(dpy, e->keycode, 0, 0);
   unsigned st = e->state & (ControlMask | ShiftMask | Mod1Mask);
   if (asleep) { sleep_display(0); return; }
-  if (lk.on) { if (now_ms() - wake_t > 300) unlock_screen(); return; }
+  if (lk.on) { lock_key(ks, txt); return; }
   if (sw.open) {
     if (base == XK_Tab) sw_step(st & ShiftMask ? -1 : 1);
     else if (base == XK_Left) sw_step(-1); else if (base == XK_Right) sw_step(1);
@@ -252,7 +278,7 @@ static void dock_check_long(void) {
 }
 static void modal_press(int x, int y, int button) {
   modal_pressed = 1; modal_press_inside = 0;
-  if (lk.on) { if (!lk.leaving && now_ms() - wake_t > 300) unlock_screen(); return; }
+  if (lk.on) { lock_press(x, y); return; }
   if (sw.open) { int i = (x - sw.x - 16) / SW_CELL; if (y >= sw.y && y < sw.y + sw.h && i >= 0 && i < sw.n) { sw.sel = i; sw_close(1); } else sw_close(0); return; }
   if (menu.open) {
     int i = menu_hit(x, y);
@@ -296,6 +322,7 @@ static void modal_motion(int x, int y, int pressed) {
 }
 static void modal_release(int x, int y) {
   int inside = modal_press_inside; modal_pressed = 0;
+  if (lk.on) { lock_release(x, y); return; }
   if (menu.open) {
     if (menu_slider >= 0) { MenuItem *m = &menu.it[menu_slider]; if (!strcmp(m->action, "slider:volume")) set_volume((int)(m->val * 100 + .5f), 1); menu_slider = -1; return; }
     int i = menu_hit(x, y);
@@ -562,6 +589,7 @@ int main(int argc, char **argv) {
   mkfifo(FIFO, 0666); fifo_fd = open(FIFO, O_RDONLY | O_NONBLOCK);
   unlink(FIFO_COMPAT); mkfifo(FIFO_COMPAT, 0666); fifo2_fd = open(FIFO_COMPAT, O_RDONLY | O_NONBLOCK);
   if (argc > 1 && !strcmp(argv[1], "--lock")) lock_screen();
+  sleep_power_mode(0);
   PH(paint(); XSync(dpy, False));
   LOG("mshell up in %.0f ms (%dx%d depth %d, stats page %s)\n", now_ms() - t_start, SW, SH, depth, sn ? "yes" : "no");
 
@@ -574,6 +602,7 @@ int main(int argc, char **argv) {
     double now = now_ms();
     dock_check_long();
     if (dock_peek && dock_peek_until > 0 && now >= dock_peek_until && dock_press < 0 && !(menu.open && !menu.from_bar)) dock_hide_peek();
+    if (lk.on && !lk.leaving && ((lk.wait_until > 0 && now >= lk.wait_until) || (lk.err_until > 0 && now >= lk.err_until))) lock_tick(now);
     int animating = anim_count > 0 || anim_wanted;
     if (animating && now >= next_frame) {
       anim_wanted = 0;
@@ -616,6 +645,8 @@ int main(int argc, char **argv) {
       double nm = (60 - time(0) % 60) * 1000.0; double tt = fmin(nm, next_poll - now);
       if (dock_press >= 0) tt = fmin(tt, 50); if (vol_pending >= 0) tt = fmin(tt, 130);
       if (dock_peek && dock_peek_until > 0) tt = fmin(tt, fmax(50, dock_peek_until - now));
+      if (lk.on && lk.wait_until > 0) tt = fmin(tt, 500);
+      else if (lk.on && lk.err_until > 0) tt = fmin(tt, fmax(50, lk.err_until - now));
       timeout = (int)fmax(1, tt);
     }
     if (poll(pf, np, timeout) > 0) {

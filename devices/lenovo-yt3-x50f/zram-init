@@ -1,0 +1,12 @@
+#!/bin/sh
+# Enable 512 MB compressed zRAM swap on stock 3.10 kernel (CONFIG_ZRAM=y).
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+[ -b /dev/block/zram0 ] && [ -w /sys/block/zram0/disksize ] || exit 0
+if ! grep -q zram0 /proc/swaps 2>/dev/null; then
+  echo 1 > /sys/block/zram0/reset 2>/dev/null || true
+  echo 536870912 > /sys/block/zram0/disksize
+  mkswap /dev/block/zram0 >/dev/null
+  swapon -p 100 /dev/block/zram0
+fi
+echo 80 > /proc/sys/vm/swappiness 2>/dev/null || true
+echo 0 > /proc/sys/vm/page-cluster 2>/dev/null || true

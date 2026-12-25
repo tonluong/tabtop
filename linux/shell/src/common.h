@@ -169,6 +169,7 @@ static Rect dock_icon_rect_for_app(int app);
 static void update_input_windows(void);
 static void load_assets(void);
 static int dock_autohide;
+static double wake_t;
 static int mc_is_active(void);
 static void dock_update_input(void);
 static void dock_reveal(int from_touch);
